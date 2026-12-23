@@ -18,6 +18,7 @@ using Sendspin.SDK.Protocol.Messages;
 using Sendspin.SDK.Synchronization;
 using Sendspin.Windows.Services.Audio;
 using Sendspin.Windows.Services.Audio.Capture;
+using Sendspin.Windows.Services.Audio.Diagnostics;
 using Sendspin.Windows.Services.Configuration;
 using Sendspin.Windows.Services.Discord;
 using Sendspin.Windows.Services.Lifecycle;
@@ -47,6 +48,7 @@ public partial class App : Application
     private IConfiguration? _configuration;
     private MainViewModel? _mainViewModel;
     private TaskbarIcon? _trayIcon;
+    private CallbackTraceRecorder? _callbackTrace;
     private LoggingSettings _currentLoggingSettings = new();
 
     /// <summary>
@@ -422,12 +424,27 @@ public partial class App : Application
         // resolved output latency (and whether it was measured at all) travels through this.
         services.AddSingleton<OutputLatencyReporter>();
 
+        // Diagnostic only: records the timing of every render callback to a file beside the logs.
+        // One recorder for the process, shared by each transient player. Off unless configured.
+        if (_configuration!.GetValue("Audio:Diagnostics:CallbackTrace:Enabled", false))
+        {
+            _callbackTrace = CallbackTraceRecorder.TryCreate(
+                AppPaths.LogDirectory,
+                _configuration!.GetValue("Audio:Diagnostics:CallbackTrace:PollIntervalMicroseconds", 1000),
+                _configuration!.GetValue("Audio:Diagnostics:CallbackTrace:MaxFileSizeMB", 1024L) * 1024L * 1024L,
+                out var traceError);
+            if (_callbackTrace == null && traceError != null)
+            {
+                Log.Warning(traceError, "Callback trace could not be started");
+            }
+        }
+
         services.AddTransient<IAudioPlayer>(sp =>
         {
             var logger = sp.GetRequiredService<ILogger<WasapiAudioPlayer>>();
             var currentDeviceId = _configuration!.GetValue<string?>("Audio:DeviceId");
             var latencyReporter = sp.GetRequiredService<OutputLatencyReporter>();
-            return new WasapiAudioPlayer(logger, currentDeviceId, mechanism, useDeviceClock, latencyReporter);
+            return new WasapiAudioPlayer(logger, currentDeviceId, mechanism, useDeviceClock, latencyReporter, _callbackTrace);
         });
 
         // Audio pipeline - orchestrates decoder, buffer, and player
@@ -814,6 +831,10 @@ public partial class App : Application
                     "Shutdown did not complete within {Timeout}s; exiting anyway. The server may not have received client/goodbye",
                     ShutdownTimeout.TotalSeconds);
             }
+
+            // Close the diagnostic callback trace, if one is being recorded, after the player that
+            // feeds it has stopped.
+            _callbackTrace?.Dispose();
         }
         catch (Exception ex)
         {

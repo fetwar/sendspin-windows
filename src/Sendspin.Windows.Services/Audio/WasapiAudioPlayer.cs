@@ -8,6 +8,7 @@ using NAudio.Wave;
 using Sendspin.SDK.Audio;
 using Sendspin.SDK.Models;
 using Sendspin.SDK.Synchronization;
+using Sendspin.Windows.Services.Audio.Diagnostics;
 using Sendspin.Windows.Services.Models;
 
 namespace Sendspin.Windows.Services.Audio;
@@ -99,6 +100,11 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     public const int EstimatedOutputLatencyMs = RequestedLatencyMs + WindowsAudioEngineOverheadMs;
 
     private readonly OutputLatencyReporter? _latencyReporter;
+
+    // Optional per-callback timing trace (diagnostic). Null unless switched on in configuration;
+    // when set, it wraps the output chain and records, it changes nothing that is played.
+    private readonly CallbackTraceRecorder? _callbackTrace;
+    private CallbackTraceSampleProvider? _traceProvider;
 
     /// <summary>
     /// Gets the detected output latency in milliseconds.
@@ -297,18 +303,23 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     /// Optional sink for the resolved output latency and its provenance, so a display can tell a
     /// measurement from an estimate. Null in tests and wherever nothing is watching.
     /// </param>
+    /// <param name="callbackTrace">
+    /// Optional diagnostic recorder for per-callback timing. Null (the default) records nothing.
+    /// </param>
     public WasapiAudioPlayer(
         ILogger<WasapiAudioPlayer> logger,
         string? deviceId = null,
         SyncCorrectionMechanism mechanism = SyncCorrectionMechanism.SmoothResampling,
         bool useDeviceClock = false,
-        OutputLatencyReporter? latencyReporter = null)
+        OutputLatencyReporter? latencyReporter = null,
+        CallbackTraceRecorder? callbackTrace = null)
     {
         _logger = logger;
         _deviceId = deviceId;
         _mechanism = mechanism;
         _useDeviceClock = useDeviceClock;
         _latencyReporter = latencyReporter;
+        _callbackTrace = callbackTrace;
     }
 
     /// <summary>
@@ -477,7 +488,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         _sampleProvider.Volume = _volume;
         _sampleProvider.IsMuted = _isMuted;
 
-        _wasapiOut.Init(BuildOutputChain(_sampleProvider));
+        _wasapiOut.Init(WithCallbackTrace(BuildOutputChain(_sampleProvider)));
 
         // Now that Init() has initialized the underlying AudioClient, read the real device latency.
         // Querying earlier throws AUDCLNT_E_NOT_INITIALIZED and falls back to an estimate.
@@ -519,6 +530,47 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         }
 
         return new DeviceRateSampleProvider(correctedProvider, _deviceNativeSampleRate, _logger);
+    }
+
+    /// <summary>
+    /// Wraps the finished output chain in the callback trace, when one is configured.
+    /// </summary>
+    private ISampleProvider WithCallbackTrace(ISampleProvider chain)
+    {
+        _traceProvider = null;
+        if (_callbackTrace == null)
+        {
+            return chain;
+        }
+
+        _traceProvider = new CallbackTraceSampleProvider(chain, _callbackTrace, _buffer, _correctedSource);
+        return _traceProvider;
+    }
+
+    /// <summary>
+    /// Points the callback trace at a freshly initialized output. <paramref name="audioClient"/> is
+    /// null when it could not be reached; callbacks are then still timed, without device readings.
+    /// </summary>
+    private void AttachCallbackTrace(WasapiOut wasapiOut, AudioClient? audioClient)
+    {
+        if (_callbackTrace == null || _traceProvider == null)
+        {
+            return;
+        }
+
+        var format = wasapiOut.OutputWaveFormat;
+        var device = _callbackTrace.AttachDevice(
+            audioClient,
+            format?.SampleRate ?? _deviceNativeSampleRate,
+            format?.Channels ?? 2);
+        _traceProvider.SetDevice(device);
+
+        _logger.LogWarning(
+            "[Diag] Callback trace is ON (generation {Generation}, buffer {BufferFrames} frames, device clock {ClockFrequency} Hz): {Path}",
+            device.Generation,
+            device.BufferFrames,
+            device.ClockFrequency,
+            _callbackTrace.FilePath);
     }
 
     /// <summary>
@@ -660,6 +712,8 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                             _logger.LogDebug(stopEx, "Ignoring error stopping previous audio output");
                         }
 
+                        // The trace's polling thread must be off the device before it is released.
+                        _callbackTrace?.DetachDevice();
                         _wasapiOut.Dispose();
                         _wasapiOut = null;
                     }
@@ -724,7 +778,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     // device's native rate (the old device-rate provider converted to the old rate).
                     if (currentSampleProvider != null)
                     {
-                        _wasapiOut.Init(BuildOutputChain(currentSampleProvider));
+                        _wasapiOut.Init(WithCallbackTrace(BuildOutputChain(currentSampleProvider)));
                         _logger.LogDebug(
                             "Sample source re-attached to new device ({DeviceRate}Hz)",
                             _deviceNativeSampleRate);
@@ -793,6 +847,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     _logger.LogDebug(stopEx, "Ignoring error stopping audio output during dispose");
                 }
 
+                _callbackTrace?.DetachDevice();
                 _wasapiOut.Dispose();
                 _wasapiOut = null;
             }
@@ -995,6 +1050,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private OutputLatencyReading GetActualOutputLatency(WasapiOut wasapiOut)
     {
         var audioClient = TryGetAudioClient(wasapiOut);
+        AttachCallbackTrace(wasapiOut, audioClient);
         if (audioClient == null)
         {
             Volatile.Write(ref _queuedLatencyProbe, null);

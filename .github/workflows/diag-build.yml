@@ -1,0 +1,71 @@
+name: Diagnostic build
+
+# Fork-only. Builds an unsigned, self-contained portable build from a diag/** branch and keeps it
+# as a workflow artifact. It creates no release and uses no secret, so it needs nothing beyond a
+# fork with Actions enabled. Normal CI (ci.yml) and releases are unaffected.
+
+on:
+  push:
+    branches: ['diag/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  PROJECT_PATH: 'src/Sendspin.Windows/Sendspin.Windows.csproj'
+
+jobs:
+  diag-build:
+    if: github.repository != 'Sendspin/sendspin-windows'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      - name: Test
+        env:
+          SENDSPIN_TRACE_SAMPLE_DIR: ${{ runner.temp }}\trace-samples
+        run: dotnet test -c Release --no-build --verbosity normal
+
+      # The tests leave trace files written by the real recorder; reading them here proves the
+      # Python reader and the C# writer agree on the format.
+      - name: Read the test traces with the Python reader
+        run: |
+          Get-ChildItem "${{ runner.temp }}\trace-samples" -Filter *.sscbt | ForEach-Object {
+            python tools/diag/callback_trace.py summary $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Generate diagnostic version
+        id: version
+        run: |
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $version = "3.0.0-diag.$shortSha"
+          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+          echo "Diagnostic version: $version"
+
+      - name: Publish win-x64 (self-contained)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishTrimmed=false -p:Version=${{ steps.version.outputs.VERSION }} -p:AssemblyVersion=3.0.0.0 -p:FileVersion=3.0.0.0 -o publish/diag
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Sendspin.Windows-${{ steps.version.outputs.VERSION }}-portable-selfcontained-win-x64
+          path: publish/diag
+          if-no-files-found: error
+          retention-days: 30
